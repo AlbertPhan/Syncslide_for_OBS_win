@@ -4,7 +4,7 @@ import threading
 import time
 import urllib.parse
 import webbrowser
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -64,7 +64,17 @@ DEFAULT_SLIDE_DURATION_MS = 5000
 DEFAULT_FADE_DURATION_MS = 1000
 DEFAULT_WEB_ROOT = str(Path.home() / "syncslide_obs_web")
 SETTINGS_PATH = Path.home() / ".syncslide_obs_settings.json"
-ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".webm", ".ogv"}
+ALLOWED_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
+MEDIA_CONTENT_TYPES = {
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+    ".gif": "image/gif", ".webp": "image/webp",
+    # .m4v/.mov are served as video/mp4 so Chromium (OBS Browser Source) will play H.264 content.
+    ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/mp4",
+    ".webm": "video/webm", ".ogv": "video/ogg",
+}
+STREAM_CHUNK_SIZE = 256 * 1024
 
 HTML_TEMPLATE = """<!doctype html>
 <html lang="en">
@@ -81,41 +91,32 @@ HTML_TEMPLATE = """<!doctype html>
   </style>
 </head>
 <body>
-  <div id="stage"><div id="empty">No images found in the selected folders.</div></div>
+  <div id="stage"><div id="empty">No images or videos found in the selected folders.</div></div>
   <script>
     let slideDurationMs = __SLIDE_DURATION_MS__;
     let fadeDurationMs = __FADE_DURATION_MS__;
     let randomOrder = __RANDOM_ORDER__;
+    let playMediaToEnd = __PLAY_MEDIA_TO_END__;
+    let muteVideos = __MUTE_VIDEOS__;
     const MANIFEST_REFRESH_MS = 3000;
     const CONFIG_REFRESH_MS = 1500;
+    const MEDIA_LOAD_TIMEOUT_MS = 15000;
+    const ERROR_SKIP_DELAY_MS = 1000;
+    const VIDEO_STALL_GRACE_MS = 5000;
 
-    let manifestImages = [];
+    // Manifest items: { name, url, type: "image" | "gif" | "video", duration_ms? }
+    let manifestItems = [];
     let playQueue = [];
     let queueIndex = 0;
-    let slideA = null;
-    let slideB = null;
-    let showingA = true;
-    let slideshowTimer = null;
-
-    function ensureSlides() {
-      if (slideA && slideB) return;
-      slideA = document.createElement("img");
-      slideB = document.createElement("img");
-      slideA.className = "slide visible";
-      slideB.className = "slide";
-      document.getElementById("stage").appendChild(slideA);
-      document.getElementById("stage").appendChild(slideB);
-    }
-
-    function applyFadeDuration() {
-      ensureSlides();
-      slideA.style.transition = `opacity ${fadeDurationMs}ms ease-in-out`;
-      slideB.style.transition = `opacity ${fadeDurationMs}ms ease-in-out`;
-    }
+    let currentEl = null;
+    let currentItem = null;
+    let currentShownAt = 0;
+    let advanceTimer = null;
+    let loadToken = 0;
 
     function updateEmptyState() {
       const el = document.getElementById("empty");
-      el.style.display = manifestImages.length ? "none" : "flex";
+      el.style.display = manifestItems.length ? "none" : "flex";
     }
 
     function shuffleArray(array) {
@@ -127,24 +128,25 @@ HTML_TEMPLATE = """<!doctype html>
       return copy;
     }
 
-    function rebuildQueue(preserveCurrent = false) {
-      if (!manifestImages.length) {
+    function rebuildQueue(preserveCurrent = false, lastUrl = null) {
+      if (!manifestItems.length) {
         playQueue = [];
         queueIndex = 0;
         return;
       }
-      const currentUrl =
-        preserveCurrent && playQueue.length && queueIndex > 0
-          ? playQueue[Math.min(queueIndex - 1, playQueue.length - 1)].url
-          : null;
+      const currentUrl = lastUrl || (currentItem ? currentItem.url : null);
 
-      playQueue = randomOrder ? shuffleArray(manifestImages) : [...manifestImages];
+      playQueue = randomOrder ? shuffleArray(manifestItems) : [...manifestItems];
 
-      if (currentUrl) {
-        const idx = playQueue.findIndex(img => img.url === currentUrl);
+      if (preserveCurrent && currentUrl) {
+        const idx = playQueue.findIndex(item => item.url === currentUrl);
         queueIndex = idx >= 0 ? (idx + 1) % playQueue.length : 0;
       } else {
         queueIndex = 0;
+        // Avoid showing the same item twice in a row when a shuffled list restarts.
+        if (randomOrder && currentUrl && playQueue.length > 1 && playQueue[0].url === currentUrl) {
+          [playQueue[0], playQueue[1]] = [playQueue[1], playQueue[0]];
+        }
       }
     }
 
@@ -160,7 +162,7 @@ HTML_TEMPLATE = """<!doctype html>
       return await res.json();
     }
 
-    function sameImageList(a, b) {
+    function sameItemList(a, b) {
       if (a.length !== b.length) return false;
       for (let i = 0; i < a.length; i++) {
         if (a[i].url !== b[i].url) return false;
@@ -171,9 +173,9 @@ HTML_TEMPLATE = """<!doctype html>
     async function updateManifest() {
       try {
         const data = await fetchManifest();
-        const newImages = data.images || [];
-        if (!sameImageList(manifestImages, newImages)) {
-          manifestImages = newImages;
+        const newItems = data.items || data.images || [];
+        if (!sameItemList(manifestItems, newItems)) {
+          manifestItems = newItems;
           updateEmptyState();
           rebuildQueue(true);
         }
@@ -186,71 +188,201 @@ HTML_TEMPLATE = """<!doctype html>
       try {
         const data = await fetchConfig();
         const newSlide = Math.max(1000, parseInt(data.slide_duration_ms || 5000, 10));
-        const newFade = Math.max(0, parseInt(data.fade_duration_ms || 1000, 10));
+        const newFade = Math.max(0, parseInt(data.fade_duration_ms ?? 1000, 10));
         const newRandom = !!data.random_order;
+        const newPlayToEnd = data.play_media_to_end === undefined ? playMediaToEnd : !!data.play_media_to_end;
+        const newMute = data.mute_videos === undefined ? muteVideos : !!data.mute_videos;
+        let reschedule = false;
         if (newSlide !== slideDurationMs) {
           slideDurationMs = newSlide;
-          restartSlideshowTimer();
+          reschedule = true;
         }
         if (newFade !== fadeDurationMs) {
           fadeDurationMs = newFade;
-          applyFadeDuration();
         }
         if (newRandom !== randomOrder) {
           randomOrder = newRandom;
           rebuildQueue(true);
         }
+        if (newPlayToEnd !== playMediaToEnd) {
+          playMediaToEnd = newPlayToEnd;
+          reschedule = true;
+        }
+        if (newMute !== muteVideos) {
+          muteVideos = newMute;
+          if (currentEl && currentEl.tagName === "VIDEO") currentEl.muted = muteVideos;
+        }
+        if (reschedule && currentItem) scheduleForCurrent();
       } catch (err) {
         console.error(err);
       }
     }
 
-    function showImage(url) {
-      ensureSlides();
-      const visible = showingA ? slideA : slideB;
-      const hidden = showingA ? slideB : slideA;
-      hidden.onload = () => {
-        hidden.classList.add("visible");
-        visible.classList.remove("visible");
-        showingA = !showingA;
-      };
-      hidden.src = url + `&cb=${Date.now()}`;
+    function clearAdvanceTimer() {
+      if (advanceTimer) {
+        clearTimeout(advanceTimer);
+        advanceTimer = null;
+      }
+    }
+
+    function scheduleAdvance(ms) {
+      clearAdvanceTimer();
+      advanceTimer = setTimeout(showNextSlide, Math.max(0, ms));
+    }
+
+    function createElementFor(item) {
+      if (item.type === "video") {
+        const video = document.createElement("video");
+        video.className = "slide";
+        video.muted = muteVideos;
+        video.playsInline = true;
+        video.preload = "auto";
+        video.src = item.url;
+        return video;
+      }
+      const img = document.createElement("img");
+      img.className = "slide";
+      // Cache-bust so animated GIFs always start from their first frame.
+      img.src = `${item.url}&cb=${Date.now()}`;
+      return img;
+    }
+
+    function waitForReady(el, item) {
+      return new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error(`Timed out loading ${item.name}`)), MEDIA_LOAD_TIMEOUT_MS);
+        el.addEventListener(item.type === "video" ? "canplay" : "load", () => {
+          clearTimeout(timeout);
+          resolve();
+        }, { once: true });
+        el.addEventListener("error", () => {
+          clearTimeout(timeout);
+          reject(new Error(`Failed to load ${item.name}`));
+        }, { once: true });
+      });
+    }
+
+    async function startVideo(video) {
+      video.muted = muteVideos;
+      try {
+        await video.play();
+      } catch (err) {
+        // Normal browsers block autoplay with sound; fall back to muted playback.
+        if (!video.muted) {
+          video.muted = true;
+          try { await video.play(); } catch (err2) { console.error(err2); }
+        } else {
+          console.error(err);
+        }
+      }
+    }
+
+    function disposeElement(el) {
+      if (el.tagName === "VIDEO") {
+        el.onended = null;
+        el.onerror = null;
+        el.pause();
+        el.removeAttribute("src");
+        el.load();
+      }
+      el.remove();
+    }
+
+    // Decide when to move on from the item currently on screen.
+    function scheduleForCurrent() {
+      const item = currentItem;
+      const el = currentEl;
+      if (!item || !el) return;
+      const elapsed = performance.now() - currentShownAt;
+
+      if (item.type === "video") {
+        el.onerror = () => {
+          if (el === currentEl) scheduleAdvance(ERROR_SKIP_DELAY_MS);
+        };
+        if (playMediaToEnd) {
+          // Play the video to the end; replay short clips until the slide duration is reached.
+          el.loop = false;
+          el.onended = () => {
+            if (el !== currentEl) return;
+            if (performance.now() - currentShownAt >= slideDurationMs) {
+              showNextSlide();
+            } else {
+              el.currentTime = 0;
+              el.play().catch(err => console.error(err));
+            }
+          };
+          clearAdvanceTimer();
+          // Safety net in case the video stalls and never fires "ended".
+          if (Number.isFinite(el.duration) && el.duration > 0) {
+            scheduleAdvance(slideDurationMs + el.duration * 1000 + VIDEO_STALL_GRACE_MS - elapsed);
+          }
+          return;
+        }
+        el.onended = null;
+        el.loop = true;
+        scheduleAdvance(slideDurationMs - elapsed);
+        return;
+      }
+
+      let duration = slideDurationMs;
+      if (item.type === "gif" && playMediaToEnd && item.duration_ms > 0) {
+        // Show whole animation loops, at least as long as the slide duration.
+        duration = Math.max(1, Math.ceil(slideDurationMs / item.duration_ms)) * item.duration_ms;
+      }
+      scheduleAdvance(duration - elapsed);
+    }
+
+    async function showItem(item) {
+      const token = ++loadToken;
+      clearAdvanceTimer();
+      const el = createElementFor(item);
+      el.style.transition = `opacity ${fadeDurationMs}ms ease-in-out`;
+      document.getElementById("stage").appendChild(el);
+
+      try {
+        await waitForReady(el, item);
+      } catch (err) {
+        console.error(err);
+        disposeElement(el);
+        if (token === loadToken) scheduleAdvance(ERROR_SKIP_DELAY_MS);
+        return;
+      }
+      if (token !== loadToken) { disposeElement(el); return; }
+
+      if (item.type === "video") await startVideo(el);
+      if (token !== loadToken) { disposeElement(el); return; }
+
+      const previous = currentEl;
+      currentEl = el;
+      currentItem = item;
+      currentShownAt = performance.now();
+      void el.offsetWidth; // force layout so the opacity transition runs
+      el.classList.add("visible");
+      if (previous) setTimeout(() => disposeElement(previous), fadeDurationMs + 50);
+      scheduleForCurrent();
     }
 
     async function showNextSlide() {
+      clearAdvanceTimer();
       await updateManifest();
       if (!playQueue.length) {
-        restartSlideshowTimer();
+        scheduleAdvance(slideDurationMs);
         return;
       }
       if (queueIndex >= playQueue.length) rebuildQueue(false);
-      const image = playQueue[queueIndex];
-      showImage(image.url);
+      const item = playQueue[queueIndex];
       queueIndex += 1;
-      if (queueIndex >= playQueue.length) rebuildQueue(false);
-      restartSlideshowTimer();
-    }
-
-    function restartSlideshowTimer() {
-      if (slideshowTimer) clearTimeout(slideshowTimer);
-      slideshowTimer = setTimeout(showNextSlide, slideDurationMs);
+      if (queueIndex >= playQueue.length) rebuildQueue(false, item.url);
+      await showItem(item);
     }
 
     async function init() {
-      ensureSlides();
-      applyFadeDuration();
-      await updateManifest();
       await updateConfig();
+      await updateManifest();
       updateEmptyState();
       rebuildQueue(false);
-      if (playQueue.length) {
-        showImage(playQueue[0].url);
-        queueIndex = 1;
-        if (queueIndex >= playQueue.length) rebuildQueue(false);
-      }
-      restartSlideshowTimer();
       setInterval(updateManifest, MANIFEST_REFRESH_MS);
       setInterval(updateConfig, CONFIG_REFRESH_MS);
+      showNextSlide();
     }
 
     init();
@@ -259,12 +391,68 @@ HTML_TEMPLATE = """<!doctype html>
 </html>
 """
 
-def render_index_html(slide_duration_ms: int, fade_duration_ms: int, object_fit: str, random_order: bool) -> str:
+def render_index_html(slide_duration_ms: int, fade_duration_ms: int, object_fit: str, random_order: bool,
+                      play_media_to_end: bool = True, mute_videos: bool = False) -> str:
     html = HTML_TEMPLATE.replace("__SLIDE_DURATION_MS__", str(max(1000, int(slide_duration_ms))))
     html = html.replace("__FADE_DURATION_MS__", str(max(0, int(fade_duration_ms))))
     html = html.replace("__OBJECT_FIT__", "cover" if object_fit == "cover" else "contain")
     html = html.replace("__RANDOM_ORDER__", "true" if random_order else "false")
+    html = html.replace("__PLAY_MEDIA_TO_END__", "true" if play_media_to_end else "false")
+    html = html.replace("__MUTE_VIDEOS__", "true" if mute_videos else "false")
     return html
+
+def _skip_gif_sub_blocks(f):
+    while True:
+        b = f.read(1)
+        if not b:
+            raise EOFError
+        if b[0] == 0:
+            return
+        f.seek(b[0], 1)
+
+def gif_animation_duration_ms(path: str) -> int:
+    """Return the duration of one loop of an animated GIF in ms, or 0 for a still/invalid GIF."""
+    frames = 0
+    total_cs = 0
+    pending_delay = None
+    try:
+        with open(path, "rb") as f:
+            header = f.read(13)
+            if len(header) < 13 or header[:6] not in (b"GIF87a", b"GIF89a"):
+                return 0
+            packed = header[10]
+            if packed & 0x80:
+                f.seek(3 * (2 ** ((packed & 0x07) + 1)), 1)
+            while True:
+                b = f.read(1)
+                if not b or b == b"\x3b":
+                    break
+                if b == b"\x21":  # extension
+                    label = f.read(1)
+                    if label == b"\xf9":  # graphic control extension
+                        size = f.read(1)
+                        data = f.read(size[0]) if size else b""
+                        if len(data) >= 3:
+                            pending_delay = int.from_bytes(data[1:3], "little")
+                    _skip_gif_sub_blocks(f)
+                elif b == b"\x2c":  # image descriptor
+                    desc = f.read(9)
+                    if len(desc) < 9:
+                        break
+                    if desc[8] & 0x80:
+                        f.seek(3 * (2 ** ((desc[8] & 0x07) + 1)), 1)
+                    f.read(1)  # LZW minimum code size
+                    _skip_gif_sub_blocks(f)
+                    frames += 1
+                    delay = pending_delay or 0
+                    # Browsers render delays of 0-1 centiseconds as 100 ms.
+                    total_cs += delay if delay > 1 else 10
+                    pending_delay = None
+                else:
+                    break
+    except (OSError, EOFError, IndexError):
+        pass
+    return total_cs * 10 if frames > 1 else 0
 
 class ConfigState:
     def __init__(self):
@@ -272,12 +460,17 @@ class ConfigState:
         self.slide_duration_ms = DEFAULT_SLIDE_DURATION_MS
         self.fade_duration_ms = DEFAULT_FADE_DURATION_MS
         self.random_order = False
+        self.play_media_to_end = True
+        self.mute_videos = False
 
-    def set_values(self, slide_duration_ms: int, fade_duration_ms: int, random_order: bool):
+    def set_values(self, slide_duration_ms: int, fade_duration_ms: int, random_order: bool,
+                   play_media_to_end: bool = True, mute_videos: bool = False):
         with self.lock:
             self.slide_duration_ms = max(1000, int(slide_duration_ms))
             self.fade_duration_ms = max(0, int(fade_duration_ms))
             self.random_order = bool(random_order)
+            self.play_media_to_end = bool(play_media_to_end)
+            self.mute_videos = bool(mute_videos)
 
     def get_json(self):
         with self.lock:
@@ -285,23 +478,44 @@ class ConfigState:
                 "slide_duration_ms": int(self.slide_duration_ms),
                 "fade_duration_ms": int(self.fade_duration_ms),
                 "random_order": bool(self.random_order),
+                "play_media_to_end": bool(self.play_media_to_end),
+                "mute_videos": bool(self.mute_videos),
             }).encode("utf-8")
 
 class ManifestState:
     def __init__(self):
         self.lock = threading.Lock()
-        self.data = {"images": [], "updated": int(time.time())}
+        self.data = {"items": [], "updated": int(time.time())}
         self.image_dirs = []
+        self._gif_cache = {}
 
     def set_dirs(self, image_dirs):
-        self.image_dirs = list(image_dirs)
+        with self.lock:
+            self.image_dirs = list(image_dirs)
         self.rebuild()
 
+    def is_servable(self, file_path: str) -> bool:
+        """Only serve media files that live directly inside one of the configured folders."""
+        if os.path.splitext(file_path)[1].lower() not in ALLOWED_EXTENSIONS:
+            return False
+        parent = os.path.normcase(os.path.dirname(os.path.abspath(file_path)))
+        with self.lock:
+            dirs = list(self.image_dirs)
+        return any(parent == os.path.normcase(os.path.abspath(d)) for d in dirs if d)
+
+    def _gif_duration(self, full_path: str, mtime: int) -> int:
+        key = (full_path, mtime)
+        if key not in self._gif_cache:
+            self._gif_cache[key] = gif_animation_duration_ms(full_path)
+        return self._gif_cache[key]
+
     def rebuild(self):
-        images = []
+        items = []
         now_ts = int(time.time())
         seen = set()
-        for image_dir in self.image_dirs:
+        with self.lock:
+            image_dirs = list(self.image_dirs)
+        for image_dir in image_dirs:
             if not image_dir or not os.path.isdir(image_dir):
                 continue
             files = []
@@ -322,9 +536,18 @@ class ManifestState:
                 except OSError:
                     mtime = now_ts
                 encoded_path = urllib.parse.quote(full_path)
-                images.append({"name": name, "url": f"/images/{encoded_path}?v={mtime}"})
+                item = {"name": name, "url": f"/images/{encoded_path}?v={mtime}", "type": "image"}
+                ext = os.path.splitext(name)[1].lower()
+                if ext in VIDEO_EXTENSIONS:
+                    item["type"] = "video"
+                elif ext == ".gif":
+                    duration_ms = self._gif_duration(full_path, mtime)
+                    if duration_ms > 0:
+                        item["type"] = "gif"
+                        item["duration_ms"] = duration_ms
+                items.append(item)
         with self.lock:
-            self.data = {"images": images, "updated": now_ts}
+            self.data = {"items": items, "updated": now_ts}
 
     def get_json(self):
         with self.lock:
@@ -347,7 +570,7 @@ class SlideshowHandler(BaseHTTPRequestHandler):
         if path.startswith("/images/"):
             encoded_path = path[len("/images/"):]
             file_path = urllib.parse.unquote(encoded_path)
-            self._serve_image(file_path); return
+            self._serve_media(file_path); return
         self.send_error(404, "Not found")
 
     def _serve_index_html(self):
@@ -363,21 +586,74 @@ class SlideshowHandler(BaseHTTPRequestHandler):
                 return
         self._send_bytes(render_index_html(DEFAULT_SLIDE_DURATION_MS, DEFAULT_FADE_DURATION_MS, "contain", False).encode("utf-8"), "text/html; charset=utf-8")
 
-    def _serve_image(self, file_path: str):
-        if not os.path.isfile(file_path):
-            self.send_error(404, "Image not found")
+    @staticmethod
+    def _parse_range(range_header: str, size: int):
+        """Parse a single 'bytes=start-end' range. Returns (start, end) or None if unsatisfiable."""
+        if not range_header.startswith("bytes=") or "," in range_header or size <= 0:
+            return None
+        start_s, _, end_s = range_header[len("bytes="):].strip().partition("-")
+        try:
+            if start_s == "":  # suffix range: last N bytes
+                length = int(end_s)
+                if length <= 0:
+                    return None
+                return max(0, size - length), size - 1
+            start = int(start_s)
+            end = int(end_s) if end_s else size - 1
+        except ValueError:
+            return None
+        if start >= size or end < start:
+            return None
+        return start, min(end, size - 1)
+
+    def _serve_media(self, file_path: str):
+        file_path = os.path.abspath(file_path)
+        if not self.manifest_state.is_servable(file_path) or not os.path.isfile(file_path):
+            self.send_error(404, "File not found")
             return
         ext = os.path.splitext(file_path)[1].lower()
-        content_type = {
-            ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
-            ".gif": "image/gif", ".webp": "image/webp",
-        }.get(ext, "application/octet-stream")
+        content_type = MEDIA_CONTENT_TYPES.get(ext, "application/octet-stream")
         try:
-            with open(file_path, "rb") as f:
-                data = f.read()
-            self._send_bytes(data, content_type)
+            f = open(file_path, "rb")
         except OSError as exc:
-            self.send_error(500, f"Failed to read image: {exc}")
+            self.send_error(500, f"Failed to read file: {exc}")
+            return
+        with f:
+            size = os.fstat(f.fileno()).st_size
+            start, end = 0, size - 1
+            status = 200
+            range_header = self.headers.get("Range")
+            if range_header:
+                parsed = self._parse_range(range_header, size)
+                if parsed is None:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                start, end = parsed
+                status = 206
+            length = max(0, end - start + 1)
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Content-Length", str(length))
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            f.seek(start)
+            remaining = length
+            try:
+                while remaining > 0:
+                    chunk = f.read(min(STREAM_CHUNK_SIZE, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                # Browsers routinely abort video requests when seeking or switching slides.
+                pass
 
     def _send_bytes(self, data: bytes, content_type: str):
         self.send_response(200)
@@ -391,19 +667,37 @@ class SlideshowHandler(BaseHTTPRequestHandler):
         return
 
 class FolderWatcher(FileSystemEventHandler):
+    DEBOUNCE_SECONDS = 1.0
+
     def __init__(self, manifest_state: ManifestState, on_change_callback):
         self.manifest_state = manifest_state
         self.on_change_callback = on_change_callback
-        self.last_run = 0.0
+        self._lock = threading.Lock()
+        self._timer = None
 
     def on_any_event(self, event):
-        now = time.time()
-        if now - self.last_run < 1.0:
+        # Reading files (e.g. streaming a video) must not trigger rebuilds.
+        if event.event_type in ("opened", "closed_no_write"):
             return
-        self.last_run = now
+        # Trailing debounce: rebuild once things settle, so the final state of a
+        # burst of events (like copying a large video) is never missed.
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+            self._timer = threading.Timer(self.DEBOUNCE_SECONDS, self._fire)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def _fire(self):
         self.manifest_state.rebuild()
         if self.on_change_callback:
             self.on_change_callback()
+
+    def cancel(self):
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
 
 class ServerController:
     def __init__(self, manifest_state: ManifestState, config_state: ConfigState, on_change_callback=None):
@@ -423,7 +717,7 @@ class ServerController:
         handler_class.manifest_state = self.manifest_state
         handler_class.config_state = self.config_state
         handler_class.index_html_path = os.path.join(web_root_dir, "index.html") if web_root_dir else None
-        self.httpd = HTTPServer((HOST, PORT), handler_class)
+        self.httpd = ThreadingHTTPServer((HOST, PORT), handler_class)
         self.server_thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.server_thread.start()
         for image_dir in image_dirs:
@@ -432,14 +726,16 @@ class ServerController:
                 observer = Observer()
                 observer.schedule(watcher, image_dir, recursive=False)
                 observer.start()
-                self.observers.append(observer)
+                self.observers.append((observer, watcher))
         self.running = True
 
-    def update_config(self, slide_duration_ms: int, fade_duration_ms: int, random_order: bool):
-        self.config_state.set_values(slide_duration_ms, fade_duration_ms, random_order)
+    def update_config(self, slide_duration_ms: int, fade_duration_ms: int, random_order: bool,
+                      play_media_to_end: bool = True, mute_videos: bool = False):
+        self.config_state.set_values(slide_duration_ms, fade_duration_ms, random_order, play_media_to_end, mute_videos)
 
     def stop(self):
-        for observer in self.observers:
+        for observer, watcher in self.observers:
+            watcher.cancel()
             observer.stop()
             observer.join(timeout=2)
         self.observers = []
@@ -461,13 +757,15 @@ class App(tk.Tk):
         self.manifest_state = ManifestState()
         self.config_state = ConfigState()
         self.server = ServerController(self.manifest_state, self.config_state, self.on_folder_change)
-        self.status_var = tk.StringVar(value="Select one or more image folders and a web folder.")
+        self.status_var = tk.StringVar(value="Select one or more media folders and a web folder.")
         self.url_var = tk.StringVar(value=f"http://{HOST}:{PORT}")
         self.web_root_var = tk.StringVar(value=DEFAULT_WEB_ROOT)
         self.slide_seconds_var = tk.StringVar(value=str(DEFAULT_SLIDE_DURATION_MS // 1000))
         self.fade_ms_var = tk.StringVar(value=str(DEFAULT_FADE_DURATION_MS))
         self.fit_mode_var = tk.StringVar(value="contain")
         self.random_order_var = tk.BooleanVar(value=False)
+        self.play_media_to_end_var = tk.BooleanVar(value=True)
+        self.mute_videos_var = tk.BooleanVar(value=False)
         self.autostart_var = tk.BooleanVar(value=False)
         self.load_settings()
         self.create_widgets()
@@ -476,9 +774,9 @@ class App(tk.Tk):
     def create_widgets(self):
         pad = {"padx": 14, "pady": 8}
         ttk.Label(self, text=APP_NAME, font=("Arial", 18, "bold")).pack(anchor="w", **pad)
-        ttk.Label(self, text="Multi-folder browser slideshow for OBS. Add one or more image folders, then use the Browser Source URL below in OBS.", wraplength=1000, justify="left").pack(anchor="w", fill="x", **pad)
+        ttk.Label(self, text="Multi-folder browser slideshow for OBS. Add one or more folders of images, GIFs or videos (mp4, mov, m4v, webm, ogv), then use the Browser Source URL below in OBS.", wraplength=1000, justify="left").pack(anchor="w", fill="x", **pad)
 
-        folders_outer = ttk.LabelFrame(self, text="Image folders / playlist")
+        folders_outer = ttk.LabelFrame(self, text="Media folders / playlist")
         folders_outer.pack(fill="both", padx=14, pady=8)
         folders_frame = ttk.Frame(folders_outer)
         folders_frame.pack(fill="both", expand=True, padx=10, pady=10)
@@ -511,9 +809,11 @@ class App(tk.Tk):
         ttk.Spinbox(grid, from_=1, to=3600, textvariable=self.slide_seconds_var, width=10, command=self.save_settings).grid(row=2, column=1, sticky="w", padx=(8, 8), pady=(8, 0))
         ttk.Label(grid, text="Fade duration (ms):").grid(row=2, column=2, sticky="w", pady=(8, 0))
         ttk.Spinbox(grid, from_=0, to=10000, textvariable=self.fade_ms_var, width=10, command=self.save_settings).grid(row=2, column=3, sticky="w", padx=(8, 8), pady=(8, 0))
-        ttk.Label(grid, text="Image fit:").grid(row=2, column=4, sticky="w", pady=(8, 0))
+        ttk.Label(grid, text="Media fit:").grid(row=2, column=4, sticky="w", pady=(8, 0))
         ttk.Combobox(grid, textvariable=self.fit_mode_var, values=["contain", "cover"], width=12, state="readonly").grid(row=2, column=5, sticky="w", padx=(8, 8), pady=(8, 0))
-        ttk.Checkbutton(grid, text="Random order (shuffle full list)", variable=self.random_order_var, command=self.save_settings).grid(row=3, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        ttk.Checkbutton(grid, text="Random order (shuffle full list)", variable=self.random_order_var, command=self.save_settings).grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        ttk.Checkbutton(grid, text="Play videos/GIFs to the end (min. slide duration)", variable=self.play_media_to_end_var, command=self.save_settings).grid(row=3, column=2, columnspan=2, sticky="w", pady=(10, 0))
+        ttk.Checkbutton(grid, text="Mute videos", variable=self.mute_videos_var, command=self.save_settings).grid(row=3, column=4, columnspan=2, sticky="w", pady=(10, 0))
         buttons = ttk.Frame(grid)
         buttons.grid(row=4, column=0, columnspan=6, sticky="w", pady=(12, 0))
         ttk.Button(buttons, text="Apply playback now", command=self.apply_timing_now).pack(side="left")
@@ -584,7 +884,8 @@ class App(tk.Tk):
     def ensure_index_html(self, web_root: str):
         os.makedirs(web_root, exist_ok=True)
         index_path = os.path.join(web_root, "index.html")
-        html = render_index_html(self.get_slide_duration_ms(), self.get_fade_duration_ms(), self.fit_mode_var.get().strip() or "contain", self.random_order_var.get())
+        html = render_index_html(self.get_slide_duration_ms(), self.get_fade_duration_ms(), self.fit_mode_var.get().strip() or "contain", self.random_order_var.get(),
+                                 self.play_media_to_end_var.get(), self.mute_videos_var.get())
         created = not os.path.exists(index_path)
         with open(index_path, "w", encoding="utf-8") as f: f.write(html)
         return index_path, created
@@ -595,7 +896,7 @@ class App(tk.Tk):
         try:
             index_path, _ = self.ensure_index_html(web_root)
             if self.server.running:
-                self.server.update_config(slide_ms, fade_ms, random_order)
+                self.server.update_config(slide_ms, fade_ms, random_order, self.play_media_to_end_var.get(), self.mute_videos_var.get())
                 self.status_var.set(f"Playback updated immediately. Slide: {slide_ms // 1000}s | Fade: {fade_ms}ms | Random: {'On' if random_order else 'Off'} | index.html updated: {index_path}")
             else:
                 self.status_var.set(f"Playback saved. Slide: {slide_ms // 1000}s | Fade: {fade_ms}ms | Random: {'On' if random_order else 'Off'} | index.html updated: {index_path}")
@@ -605,14 +906,14 @@ class App(tk.Tk):
     def start_server(self):
         folders = self.get_folders(); web_root = self.web_root_var.get().strip() or DEFAULT_WEB_ROOT
         if not folders:
-            messagebox.showwarning("Image folders missing", "Add at least one image folder first."); return
+            messagebox.showwarning("Media folders missing", "Add at least one media folder first."); return
         for folder in folders:
             if not os.path.isdir(folder):
                 messagebox.showerror("Error", f"Folder does not exist:\n{folder}"); return
         try:
             slide_ms = self.get_slide_duration_ms(); fade_ms = self.get_fade_duration_ms(); random_order = self.random_order_var.get()
             index_path, created = self.ensure_index_html(web_root)
-            self.config_state.set_values(slide_ms, fade_ms, random_order)
+            self.config_state.set_values(slide_ms, fade_ms, random_order, self.play_media_to_end_var.get(), self.mute_videos_var.get())
             self.server.start(folders, web_root)
             self.start_button.configure(state="disabled")
             self.stop_button.configure(state="normal")
@@ -635,7 +936,7 @@ class App(tk.Tk):
         self.clipboard_clear(); self.clipboard_append(self.url_var.get()); self.status_var.set("URL copied to clipboard.")
 
     def on_folder_change(self):
-        self.after(0, lambda: self.status_var.set("Folders updated. New images are now visible in preview and OBS."))
+        self.after(0, lambda: self.status_var.set("Folders updated. New media is now visible in preview and OBS."))
 
     def load_settings(self):
         folders = []
@@ -648,6 +949,8 @@ class App(tk.Tk):
                 self.fade_ms_var.set(str(data.get("fade_ms", DEFAULT_FADE_DURATION_MS)))
                 self.fit_mode_var.set(data.get("fit_mode", "contain"))
                 self.random_order_var.set(bool(data.get("random_order", False)))
+                self.play_media_to_end_var.set(bool(data.get("play_media_to_end", True)))
+                self.mute_videos_var.set(bool(data.get("mute_videos", False)))
                 self.autostart_var.set(bool(data.get("autostart", False)))
             except Exception:
                 self.web_root_var.set(DEFAULT_WEB_ROOT)
@@ -677,6 +980,8 @@ class App(tk.Tk):
             "fade_ms": fade_ms,
             "fit_mode": self.fit_mode_var.get().strip() or "contain",
             "random_order": bool(self.random_order_var.get()),
+            "play_media_to_end": bool(self.play_media_to_end_var.get()),
+            "mute_videos": bool(self.mute_videos_var.get()),
             "autostart": bool(self.autostart_var.get()),
         }
         SETTINGS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -5,6 +5,9 @@ SyncSlide for OBS is a lightweight desktop tool that creates a live-updating sli
 ## Features
 
 - Auto-updating slideshow
+- Images (jpg, png, webp), animated GIFs and videos (mp4, mov, m4v, webm, ogv)
+- Videos and GIFs can play to the end (short clips repeat until the slide duration is reached)
+- Optional video muting
 - Multi-folder playlist
 - Shuffle mode
 - Adjustable slide duration
