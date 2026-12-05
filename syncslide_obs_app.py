@@ -106,8 +106,17 @@ HTML_TEMPLATE = """<!doctype html>
 
     // Manifest items: { name, url, type: "image" | "gif" | "video", duration_ms? }
     let manifestItems = [];
-    let playQueue = [];
-    let queueIndex = 0;
+    let itemsByKey = new Map();
+    // Play queue, tracked by stable item keys (file path without the ?v=mtime suffix):
+    //   remaining    - keys still to be shown in the current pass, in play order
+    //   knownKeys    - keys that existed when `remaining` was last reconciled
+    //   lastShownKey - the item most recently taken from the queue
+    // The state is saved to localStorage so a page reload (OBS restart, source
+    // refresh, scene change) continues the current pass instead of reshuffling.
+    const QUEUE_STORAGE_KEY = "syncslide_obs_queue_v1";
+    let remaining = [];
+    let knownKeys = new Set();
+    let lastShownKey = null;
     let currentEl = null;
     let currentItem = null;
     let currentShownAt = 0;
@@ -128,26 +137,102 @@ HTML_TEMPLATE = """<!doctype html>
       return copy;
     }
 
-    function rebuildQueue(preserveCurrent = false, lastUrl = null) {
-      if (!manifestItems.length) {
-        playQueue = [];
-        queueIndex = 0;
+    function itemKey(item) {
+      return item.url.split("?")[0];
+    }
+
+    function manifestKeys() {
+      return manifestItems.map(itemKey);
+    }
+
+    function saveQueueState() {
+      try {
+        localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify({
+          remaining, known: [...knownKeys], last: lastShownKey, random: randomOrder,
+        }));
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    // Restores saved queue state. Returns the saved random-order flag, or undefined if nothing was saved.
+    function loadQueueState() {
+      try {
+        const saved = JSON.parse(localStorage.getItem(QUEUE_STORAGE_KEY) || "null");
+        if (saved && Array.isArray(saved.remaining)) {
+          remaining = saved.remaining;
+          knownKeys = new Set(saved.known || []);
+          lastShownKey = saved.last || null;
+          return !!saved.random;
+        }
+      } catch (err) {
+        console.error(err);
+      }
+      return undefined;
+    }
+
+    // Sequential mode: everything after the last shown item, in folder order.
+    function sequentialRemaining(keys) {
+      const idx = keys.indexOf(lastShownKey);
+      return idx >= 0 ? keys.slice(idx + 1) : keys;
+    }
+
+    // Start a new pass once every item has been shown.
+    function startNewPass() {
+      const keys = manifestKeys();
+      if (!randomOrder) {
+        remaining = keys;
         return;
       }
-      const currentUrl = lastUrl || (currentItem ? currentItem.url : null);
+      remaining = shuffleArray(keys);
+      // Avoid showing the same item twice in a row across the pass boundary.
+      if (remaining.length > 1 && remaining[0] === lastShownKey) {
+        const j = 1 + Math.floor(Math.random() * (remaining.length - 1));
+        [remaining[0], remaining[j]] = [remaining[j], remaining[0]];
+      }
+    }
 
-      playQueue = randomOrder ? shuffleArray(manifestItems) : [...manifestItems];
-
-      if (preserveCurrent && currentUrl) {
-        const idx = playQueue.findIndex(item => item.url === currentUrl);
-        queueIndex = idx >= 0 ? (idx + 1) % playQueue.length : 0;
+    // Bring the queue in line with the current file list without restarting the pass:
+    // deleted files are dropped, and new files are mixed into the unplayed part.
+    function reconcileQueue() {
+      const keys = manifestKeys();
+      const keySet = new Set(keys);
+      if (randomOrder) {
+        const added = keys.filter(k => !knownKeys.has(k) && k !== lastShownKey && !remaining.includes(k));
+        remaining = remaining.filter(k => keySet.has(k));
+        for (const k of added) {
+          remaining.splice(Math.floor(Math.random() * (remaining.length + 1)), 0, k);
+        }
       } else {
-        queueIndex = 0;
-        // Avoid showing the same item twice in a row when a shuffled list restarts.
-        if (randomOrder && currentUrl && playQueue.length > 1 && playQueue[0].url === currentUrl) {
-          [playQueue[0], playQueue[1]] = [playQueue[1], playQueue[0]];
+        remaining = sequentialRemaining(keys);
+      }
+      knownKeys = keySet;
+      saveQueueState();
+    }
+
+    // Shuffle was switched on or off.
+    function onOrderModeChanged() {
+      const keys = manifestKeys();
+      remaining = randomOrder ? shuffleArray(keys.filter(k => k !== lastShownKey)) : sequentialRemaining(keys);
+      knownKeys = new Set(keys);
+      saveQueueState();
+    }
+
+    function takeNextItem() {
+      if (!manifestItems.length) return null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (!remaining.length) startNewPass();
+        while (remaining.length) {
+          const key = remaining.shift();
+          const item = itemsByKey.get(key);
+          if (item) {
+            lastShownKey = key;
+            saveQueueState();
+            return item;
+          }
         }
       }
+      return null;
     }
 
     async function fetchManifest() {
@@ -176,8 +261,9 @@ HTML_TEMPLATE = """<!doctype html>
         const newItems = data.items || data.images || [];
         if (!sameItemList(manifestItems, newItems)) {
           manifestItems = newItems;
+          itemsByKey = new Map(newItems.map(item => [itemKey(item), item]));
           updateEmptyState();
-          rebuildQueue(true);
+          reconcileQueue();
         }
       } catch (err) {
         console.error(err);
@@ -202,7 +288,7 @@ HTML_TEMPLATE = """<!doctype html>
         }
         if (newRandom !== randomOrder) {
           randomOrder = newRandom;
-          rebuildQueue(true);
+          onOrderModeChanged();
         }
         if (newPlayToEnd !== playMediaToEnd) {
           playMediaToEnd = newPlayToEnd;
@@ -364,22 +450,21 @@ HTML_TEMPLATE = """<!doctype html>
     async function showNextSlide() {
       clearAdvanceTimer();
       await updateManifest();
-      if (!playQueue.length) {
+      const item = takeNextItem();
+      if (!item) {
         scheduleAdvance(slideDurationMs);
         return;
       }
-      if (queueIndex >= playQueue.length) rebuildQueue(false);
-      const item = playQueue[queueIndex];
-      queueIndex += 1;
-      if (queueIndex >= playQueue.length) rebuildQueue(false, item.url);
       await showItem(item);
     }
 
     async function init() {
-      await updateConfig();
+      // Restore the queue first so nothing below can overwrite the saved pass.
+      const savedRandom = loadQueueState();
       await updateManifest();
+      await updateConfig();
+      if (savedRandom !== undefined && savedRandom !== randomOrder) onOrderModeChanged();
       updateEmptyState();
-      rebuildQueue(false);
       setInterval(updateManifest, MANIFEST_REFRESH_MS);
       setInterval(updateConfig, CONFIG_REFRESH_MS);
       showNextSlide();
@@ -666,6 +751,11 @@ class SlideshowHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return
 
+class AppHTTPServer(ThreadingHTTPServer):
+    # On Windows, SO_REUSEADDR lets a second server bind a port that is already in
+    # use, so two running copies of the app would silently share port 3210.
+    allow_reuse_address = os.name != "nt"
+
 class FolderWatcher(FileSystemEventHandler):
     DEBOUNCE_SECONDS = 1.0
 
@@ -717,7 +807,7 @@ class ServerController:
         handler_class.manifest_state = self.manifest_state
         handler_class.config_state = self.config_state
         handler_class.index_html_path = os.path.join(web_root_dir, "index.html") if web_root_dir else None
-        self.httpd = ThreadingHTTPServer((HOST, PORT), handler_class)
+        self.httpd = AppHTTPServer((HOST, PORT), handler_class)
         self.server_thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.server_thread.start()
         for image_dir in image_dirs:
