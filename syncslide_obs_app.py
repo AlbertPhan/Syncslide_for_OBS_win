@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import random
 import threading
 import time
 import urllib.parse
@@ -65,6 +66,8 @@ DEFAULT_SLIDE_DURATION_MS = 5000
 DEFAULT_FADE_DURATION_MS = 1000
 DEFAULT_WEB_ROOT = str(Path.home() / "syncslide_obs_web")
 SETTINGS_PATH = Path.home() / ".syncslide_obs_settings.json"
+# The fixed shuffle order is kept here so it survives app restarts.
+ORDER_PATH = Path.home() / ".syncslide_obs_order.json"
 COUNTER_POSITIONS = ["bottom-right", "bottom-left", "top-right", "top-left"]
 DEFAULT_COUNTER_SIZE = 14
 DEFAULT_COUNTER_POSITION = "bottom-right"
@@ -116,6 +119,7 @@ HTML_TEMPLATE = """<!doctype html>
     let showCounter = __SHOW_COUNTER__;
     let counterSize = __COUNTER_SIZE__;
     let counterPosition = "__COUNTER_POSITION__";
+    let showNewNext = __SHOW_NEW_NEXT__;
     const COUNTER_MARGIN_PX = 12;
     // Version of this page's code. When the app reports a different version (the app
     // was updated while OBS kept this page open), reload at the next slide change.
@@ -128,21 +132,31 @@ HTML_TEMPLATE = """<!doctype html>
     const ERROR_SKIP_DELAY_MS = 1000;
     const VIDEO_STALL_GRACE_MS = 5000;
 
-    // Manifest items: { name, url, type: "image" | "gif" | "video", duration_ms? }
+    // Manifest items: { name, url, type: "image" | "gif" | "video", duration_ms? }, in folder order.
+    // manifestOrder is the app's fixed shuffle order (item keys). It only changes when files are
+    // added/removed or when "Reshuffle now" is pressed (which bumps manifestOrderId).
     let manifestItems = [];
     let itemsByKey = new Map();
-    // Play queue, tracked by stable item keys (file path without the ?v=mtime suffix):
-    //   remaining    - keys still to be shown in the current pass, in play order
-    //   knownKeys    - keys that existed when `remaining` was last reconciled
-    //   lastShownKey - the item most recently taken from the queue
-    //   passShown    - how many items have been taken in the current pass
-    // The state is saved to localStorage so a page reload (OBS restart, source
-    // refresh, scene change) continues the current pass instead of reshuffling.
-    const QUEUE_STORAGE_KEY = "syncslide_obs_queue_v1";
-    let remaining = [];
-    let knownKeys = new Set();
-    let lastShownKey = null;
+    let manifestOrder = [];
+    let manifestOrderId = 0;
+    let manifestSignature = "";
+    let sequence = []; // play order in use: the fixed shuffle order, or folder order when shuffle is off
+    // Playback position, saved to localStorage so a reload (OBS restart, source refresh,
+    // scene change) resumes where it was:
+    //   cursorKey/cursorIndex - the last item taken in sequence order (our place in the loop)
+    //   passShown  - items shown in the current loop (for the counter)
+    //   priority   - new files waiting to be shown next ("Show new files next")
+    //   skipKeys   - items already shown early this loop; skipped when the loop reaches them
+    //   knownKeys  - files seen before, to detect new ones
+    //   queueOrderId - the shuffle order the position refers to
+    const QUEUE_STORAGE_KEY = "syncslide_obs_queue_v2";
+    let cursorKey = null;
+    let cursorIndex = -1;
     let passShown = 0;
+    let priority = [];
+    let skipKeys = new Set();
+    let knownKeys = new Set();
+    let queueOrderId = null;
     let currentEl = null;
     let currentItem = null;
     let currentShownAt = 0;
@@ -154,22 +168,13 @@ HTML_TEMPLATE = """<!doctype html>
       el.style.display = manifestItems.length ? "none" : "flex";
     }
 
-    function shuffleArray(array) {
-      const copy = [...array];
-      for (let i = copy.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [copy[i], copy[j]] = [copy[j], copy[i]];
-      }
-      return copy;
-    }
-
     function updateCounter() {
       const el = document.getElementById("counter");
-      if (!showCounter || !manifestItems.length) {
+      if (!showCounter || !sequence.length) {
         el.style.display = "none";
         return;
       }
-      el.textContent = `${passShown}/${passShown + remaining.length}`;
+      el.textContent = `${Math.min(passShown, sequence.length)}/${sequence.length}`;
       el.style.fontSize = `${counterSize}px`;
       const [vertical, horizontal] = counterPosition.split("-");
       el.style.top = vertical === "top" ? `${COUNTER_MARGIN_PX}px` : "auto";
@@ -183,29 +188,29 @@ HTML_TEMPLATE = """<!doctype html>
       return item.url.split("?")[0];
     }
 
-    function manifestKeys() {
-      return manifestItems.map(itemKey);
-    }
-
     function saveQueueState() {
       try {
         localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify({
-          remaining, known: [...knownKeys], last: lastShownKey, random: randomOrder, shown: passShown,
+          cursorKey, cursorIndex, passShown, priority, skip: [...skipKeys], known: [...knownKeys],
+          orderId: queueOrderId, random: randomOrder,
         }));
       } catch (err) {
         console.error(err);
       }
     }
 
-    // Restores saved queue state. Returns the saved random-order flag, or undefined if nothing was saved.
+    // Restores saved position. Returns the saved shuffle flag, or undefined if nothing was saved.
     function loadQueueState() {
       try {
         const saved = JSON.parse(localStorage.getItem(QUEUE_STORAGE_KEY) || "null");
-        if (saved && Array.isArray(saved.remaining)) {
-          remaining = saved.remaining;
+        if (saved && typeof saved === "object") {
+          cursorKey = saved.cursorKey ?? null;
+          cursorIndex = Number.isInteger(saved.cursorIndex) ? saved.cursorIndex : -1;
+          passShown = Number.isInteger(saved.passShown) ? saved.passShown : 0;
+          priority = Array.isArray(saved.priority) ? saved.priority : [];
+          skipKeys = new Set(saved.skip || []);
           knownKeys = new Set(saved.known || []);
-          lastShownKey = saved.last || null;
-          passShown = Number.isInteger(saved.shown) ? saved.shown : Math.max(0, knownKeys.size - remaining.length);
+          queueOrderId = saved.orderId ?? null;
           return !!saved.random;
         }
       } catch (err) {
@@ -214,77 +219,89 @@ HTML_TEMPLATE = """<!doctype html>
       return undefined;
     }
 
-    // Sequential mode: everything after the last shown item, in folder order.
-    function sequentialRemaining(keys) {
-      const idx = keys.indexOf(lastShownKey);
-      passShown = idx + 1;
-      return idx >= 0 ? keys.slice(idx + 1) : keys;
+    function rebuildSequence() {
+      const ordered = randomOrder && manifestOrder.length ? manifestOrder.filter(k => itemsByKey.has(k)) : [];
+      sequence = ordered.length ? ordered : manifestItems.map(itemKey);
     }
 
-    // Start a new pass once every item has been shown.
-    function startNewPass() {
-      const keys = manifestKeys();
+    function startLoop() {
+      cursorKey = null;
+      cursorIndex = -1;
       passShown = 0;
-      if (!randomOrder) {
-        remaining = keys;
-        return;
-      }
-      remaining = shuffleArray(keys);
-      // Avoid showing the same item twice in a row across the pass boundary.
-      if (remaining.length > 1 && remaining[0] === lastShownKey) {
-        const j = 1 + Math.floor(Math.random() * (remaining.length - 1));
-        [remaining[0], remaining[j]] = [remaining[j], remaining[0]];
-      }
+      skipKeys.clear();
     }
 
-    // Bring the queue in line with the current file list without restarting the pass:
-    // deleted files are dropped, and new files are mixed into the unplayed part.
-    function reconcileQueue() {
-      const keys = manifestKeys();
+    // Index in `sequence` of the last item taken in order (-1 = start of the loop).
+    function currentPosition() {
+      if (cursorKey === null) return -1;
+      const idx = sequence.indexOf(cursorKey);
+      // If that file was deleted, continue from about the same place.
+      return idx >= 0 ? idx : Math.min(cursorIndex, sequence.length) - 1;
+    }
+
+    function applyManifestChange() {
+      const keys = manifestItems.map(itemKey);
       const keySet = new Set(keys);
-      if (randomOrder) {
-        const added = keys.filter(k => !knownKeys.has(k) && k !== lastShownKey && !remaining.includes(k));
-        remaining = remaining.filter(k => keySet.has(k));
-        for (const k of added) {
-          remaining.splice(Math.floor(Math.random() * (remaining.length + 1)), 0, k);
+      if (knownKeys.size && showNewNext) {
+        for (const k of keys) {
+          if (!knownKeys.has(k) && !priority.includes(k)) priority.push(k);
         }
-      } else {
-        remaining = sequentialRemaining(keys);
       }
+      priority = priority.filter(k => keySet.has(k));
+      skipKeys = new Set([...skipKeys].filter(k => keySet.has(k)));
       knownKeys = keySet;
+      if (queueOrderId !== manifestOrderId) {
+        // "Reshuffle now" was pressed: start the new order from the top.
+        if (queueOrderId !== null && randomOrder) startLoop();
+        queueOrderId = manifestOrderId;
+      }
+      rebuildSequence();
       saveQueueState();
       updateCounter();
     }
 
-    // Shuffle was switched on or off.
+    // Shuffle was switched on or off: continue from the same item in the other order.
     function onOrderModeChanged() {
-      const keys = manifestKeys();
-      if (randomOrder) {
-        // New pass; the item on screen counts as its first.
-        passShown = keys.includes(lastShownKey) ? 1 : 0;
-        remaining = shuffleArray(keys.filter(k => k !== lastShownKey));
-      } else {
-        remaining = sequentialRemaining(keys);
-      }
-      knownKeys = new Set(keys);
+      rebuildSequence();
+      skipKeys.clear();
+      passShown = currentPosition() + 1;
       saveQueueState();
       updateCounter();
     }
 
     function takeNextItem() {
-      if (!manifestItems.length) return null;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        if (!remaining.length) startNewPass();
-        while (remaining.length) {
-          const key = remaining.shift();
-          const item = itemsByKey.get(key);
-          if (item) {
-            lastShownKey = key;
-            passShown += 1;
-            saveQueueState();
-            return item;
-          }
+      if (!sequence.length) return null;
+      let pos = currentPosition();
+      // New files jump the queue; they are skipped when the loop reaches their spot.
+      while (showNewNext && priority.length) {
+        const key = priority.shift();
+        const item = itemsByKey.get(key);
+        if (!item) continue;
+        if (sequence.indexOf(key) > pos) {
+          skipKeys.add(key);
+          passShown += 1;
         }
+        saveQueueState();
+        return item;
+      }
+      for (let steps = 0; steps <= sequence.length * 2; steps++) {
+        let next = pos + 1;
+        if (next >= sequence.length) {
+          // End of the loop: start over in the same order.
+          next = 0;
+          passShown = 0;
+          skipKeys.clear();
+        }
+        pos = next;
+        cursorKey = sequence[next];
+        cursorIndex = next;
+        if (skipKeys.has(cursorKey)) {
+          skipKeys.delete(cursorKey);
+          continue;
+        }
+        passShown += 1;
+        saveQueueState();
+        return itemsByKey.get(cursorKey);
       }
       return null;
     }
@@ -296,28 +313,28 @@ HTML_TEMPLATE = """<!doctype html>
     }
 
     async function fetchConfig() {
-      const res = await fetch(`/config?t=${Date.now()}`, { cache: "no-store" });
+      // Report our place in the loop so the app can slot new files into the part not yet shown.
+      const playing = encodeURIComponent(cursorKey || "");
+      const res = await fetch(`/config?t=${Date.now()}&playing=${playing}`, { cache: "no-store" });
       if (!res.ok) throw new Error("Config fetch failed");
       return await res.json();
-    }
-
-    function sameItemList(a, b) {
-      if (a.length !== b.length) return false;
-      for (let i = 0; i < a.length; i++) {
-        if (a[i].url !== b[i].url) return false;
-      }
-      return true;
     }
 
     async function updateManifest() {
       try {
         const data = await fetchManifest();
         const newItems = data.items || data.images || [];
-        if (!sameItemList(manifestItems, newItems)) {
+        const order = Array.isArray(data.order) ? data.order : [];
+        const orderId = data.order_id ?? 0;
+        const signature = `${newItems.map(i => i.url).join("|")}#${order.join("|")}#${orderId}`;
+        if (signature !== manifestSignature) {
+          manifestSignature = signature;
           manifestItems = newItems;
           itemsByKey = new Map(newItems.map(item => [itemKey(item), item]));
+          manifestOrder = order;
+          manifestOrderId = orderId;
           updateEmptyState();
-          reconcileQueue();
+          applyManifestChange();
         }
       } catch (err) {
         console.error(err);
@@ -335,6 +352,10 @@ HTML_TEMPLATE = """<!doctype html>
         if (data.show_counter !== undefined) showCounter = !!data.show_counter;
         if (data.counter_size !== undefined) counterSize = Math.max(6, parseInt(data.counter_size, 10) || 14);
         if (data.counter_position) counterPosition = String(data.counter_position);
+        if (data.show_new_next !== undefined) {
+          showNewNext = !!data.show_new_next;
+          if (!showNewNext) priority = [];
+        }
         checkPageVersion(data.page_version);
         updateCounter();
         let reschedule = false;
@@ -529,6 +550,7 @@ HTML_TEMPLATE = """<!doctype html>
       }
       await updateManifest();
       const item = takeNextItem();
+      updateConfig(); // report the new position right away
       if (!item) {
         scheduleAdvance(slideDurationMs);
         return;
@@ -562,7 +584,7 @@ PAGE_VERSION = hashlib.sha1(HTML_TEMPLATE.encode("utf-8")).hexdigest()[:12]
 def render_index_html(slide_duration_ms: int, fade_duration_ms: int, object_fit: str, random_order: bool,
                       play_media_to_end: bool = True, mute_videos: bool = False,
                       show_counter: bool = True, counter_size: int = DEFAULT_COUNTER_SIZE,
-                      counter_position: str = DEFAULT_COUNTER_POSITION) -> str:
+                      counter_position: str = DEFAULT_COUNTER_POSITION, show_new_next: bool = False) -> str:
     html = HTML_TEMPLATE.replace("__SLIDE_DURATION_MS__", str(max(1000, int(slide_duration_ms))))
     html = html.replace("__FADE_DURATION_MS__", str(max(0, int(fade_duration_ms))))
     html = html.replace("__OBJECT_FIT__", "cover" if object_fit == "cover" else "contain")
@@ -572,6 +594,7 @@ def render_index_html(slide_duration_ms: int, fade_duration_ms: int, object_fit:
     html = html.replace("__SHOW_COUNTER__", "true" if show_counter else "false")
     html = html.replace("__COUNTER_SIZE__", str(clean_counter_size(counter_size)))
     html = html.replace("__COUNTER_POSITION__", clean_counter_position(counter_position))
+    html = html.replace("__SHOW_NEW_NEXT__", "true" if show_new_next else "false")
     html = html.replace("__PAGE_VERSION__", PAGE_VERSION)
     return html
 
@@ -639,11 +662,12 @@ class ConfigState:
         self.show_counter = True
         self.counter_size = DEFAULT_COUNTER_SIZE
         self.counter_position = DEFAULT_COUNTER_POSITION
+        self.show_new_next = False
 
     def set_values(self, slide_duration_ms: int, fade_duration_ms: int, random_order: bool,
                    play_media_to_end: bool = True, mute_videos: bool = False,
                    show_counter: bool = True, counter_size: int = DEFAULT_COUNTER_SIZE,
-                   counter_position: str = DEFAULT_COUNTER_POSITION):
+                   counter_position: str = DEFAULT_COUNTER_POSITION, show_new_next: bool = False):
         with self.lock:
             self.slide_duration_ms = max(1000, int(slide_duration_ms))
             self.fade_duration_ms = max(0, int(fade_duration_ms))
@@ -653,6 +677,7 @@ class ConfigState:
             self.show_counter = bool(show_counter)
             self.counter_size = clean_counter_size(counter_size)
             self.counter_position = clean_counter_position(counter_position)
+            self.show_new_next = bool(show_new_next)
 
     def get_json(self):
         with self.lock:
@@ -665,15 +690,77 @@ class ConfigState:
                 "show_counter": bool(self.show_counter),
                 "counter_size": int(self.counter_size),
                 "counter_position": self.counter_position,
+                "show_new_next": bool(self.show_new_next),
                 "page_version": PAGE_VERSION,
             }).encode("utf-8")
 
 class ManifestState:
     def __init__(self):
         self.lock = threading.Lock()
-        self.data = {"items": [], "updated": int(time.time())}
+        self.data = {"items": [], "order": [], "order_id": 0, "updated": int(time.time())}
         self.image_dirs = []
         self._gif_cache = {}
+        # Fixed shuffle order (item keys, i.e. URLs without the ?v= suffix). It is not
+        # reshuffled when a loop ends; new files are slotted into the not-yet-shown part
+        # of the loop, and "Reshuffle now" replaces it.
+        self.order = []
+        self.order_id = 0
+        self.last_played = None  # key of the item the slideshow page last reported
+        self._load_order()
+
+    def _load_order(self):
+        try:
+            saved = json.loads(ORDER_PATH.read_text(encoding="utf-8"))
+            self.order = [k for k in saved.get("order", []) if isinstance(k, str)]
+            self.order_id = int(saved.get("order_id", 0))
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.order, self.order_id = [], 0
+
+    def _save_order(self):
+        try:
+            ORDER_PATH.write_text(json.dumps({"order": self.order, "order_id": self.order_id}), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _reconcile_order(self, keys):
+        """Drop deleted files from the order and slot new files in at random spots after the
+        item currently playing, so they show up later in the current loop. Caller holds the lock."""
+        if not keys:
+            return  # nothing to play (e.g. folders not set yet): keep the saved order
+        key_set = set(keys)
+        if not self.order:
+            new_order = list(keys)
+            random.shuffle(new_order)
+        else:
+            new_order = [k for k in self.order if k in key_set]
+            in_order = set(new_order)
+            added = [k for k in keys if k not in in_order]
+            if added:
+                start = new_order.index(self.last_played) + 1 if self.last_played in in_order else 0
+                for k in added:
+                    new_order.insert(random.randint(start, len(new_order)), k)
+        if new_order != self.order:
+            self.order = new_order
+            self._save_order()
+
+    def set_last_played(self, key: str):
+        if key:
+            with self.lock:
+                self.last_played = key
+
+    def reshuffle(self):
+        """Replace the fixed order with a fresh shuffle; open pages restart their loop."""
+        with self.lock:
+            keys = [urllib.parse.urlsplit(item["url"]).path for item in self.data["items"]] or list(self.order)
+            random.shuffle(keys)
+            if len(keys) > 1 and keys[0] == self.last_played:
+                j = random.randrange(1, len(keys))
+                keys[0], keys[j] = keys[j], keys[0]
+            self.order = keys
+            self.order_id += 1
+            self.data = {**self.data, "order": list(self.order), "order_id": self.order_id}
+            self._save_order()
+            return len(keys)
 
     def set_dirs(self, image_dirs):
         with self.lock:
@@ -732,8 +819,12 @@ class ManifestState:
                         item["type"] = "gif"
                         item["duration_ms"] = duration_ms
                 items.append(item)
+        keys = [urllib.parse.urlsplit(item["url"]).path for item in items]
         with self.lock:
-            self.data = {"items": items, "updated": now_ts}
+            self._reconcile_order(keys)
+            key_set = set(keys)
+            order = [k for k in self.order if k in key_set]
+            self.data = {"items": items, "order": order, "order_id": self.order_id, "updated": now_ts}
 
     def get_json(self):
         with self.lock:
@@ -752,6 +843,8 @@ class SlideshowHandler(BaseHTTPRequestHandler):
         if path == "/manifest":
             self._send_bytes(self.manifest_state.get_json(), "application/json; charset=utf-8"); return
         if path == "/config":
+            playing = urllib.parse.parse_qs(parsed.query).get("playing", [""])[0]
+            self.manifest_state.set_last_played(playing)
             self._send_bytes(self.config_state.get_json(), "application/json; charset=utf-8"); return
         if path.startswith("/images/"):
             encoded_path = path[len("/images/"):]
@@ -956,6 +1049,7 @@ class App(tk.Tk):
         self.play_media_to_end_var = tk.BooleanVar(value=True)
         self.mute_videos_var = tk.BooleanVar(value=False)
         self.show_counter_var = tk.BooleanVar(value=True)
+        self.show_new_next_var = tk.BooleanVar(value=False)
         self.counter_size_var = tk.StringVar(value=str(DEFAULT_COUNTER_SIZE))
         self.counter_position_var = tk.StringVar(value=DEFAULT_COUNTER_POSITION)
         self.autostart_var = tk.BooleanVar(value=False)
@@ -1006,18 +1100,20 @@ class App(tk.Tk):
         ttk.Spinbox(grid, from_=0, to=10000, textvariable=self.fade_ms_var, width=10, command=self.save_settings).grid(row=2, column=3, sticky="w", padx=(8, 8), pady=(8, 0))
         ttk.Label(grid, text="Media fit:").grid(row=2, column=4, sticky="w", pady=(8, 0))
         ttk.Combobox(grid, textvariable=self.fit_mode_var, values=["contain", "cover"], width=12, state="readonly").grid(row=2, column=5, sticky="w", padx=(8, 8), pady=(8, 0))
-        ttk.Checkbutton(grid, text="Random order (shuffle full list)", variable=self.random_order_var, command=self.save_settings).grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        ttk.Checkbutton(grid, text="Shuffle (fixed order, repeats each loop)", variable=self.random_order_var, command=self.save_settings).grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
         ttk.Checkbutton(grid, text="Play videos/GIFs to the end", variable=self.play_media_to_end_var, command=self.save_settings).grid(row=3, column=2, columnspan=2, sticky="w", pady=(10, 0))
         ttk.Checkbutton(grid, text="Mute videos", variable=self.mute_videos_var, command=self.save_settings).grid(row=3, column=4, columnspan=2, sticky="w", pady=(10, 0))
         buttons = ttk.Frame(grid)
-        ttk.Checkbutton(grid, text="Show shuffle counter (e.g. 5/120)", variable=self.show_counter_var, command=self.save_settings).grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        ttk.Label(grid, text="Counter size (px):").grid(row=4, column=2, sticky="w", pady=(8, 0))
-        ttk.Spinbox(grid, from_=6, to=200, textvariable=self.counter_size_var, width=10, command=self.save_settings).grid(row=4, column=3, sticky="w", padx=(8, 8), pady=(8, 0))
-        ttk.Label(grid, text="Counter position:").grid(row=4, column=4, sticky="w", pady=(8, 0))
-        ttk.Combobox(grid, textvariable=self.counter_position_var, values=COUNTER_POSITIONS, width=14, state="readonly").grid(row=4, column=5, sticky="w", padx=(8, 8), pady=(8, 0))
-        buttons.grid(row=5, column=0, columnspan=6, sticky="w", pady=(12, 0))
+        ttk.Checkbutton(grid, text="Show new files next (then keep their spot)", variable=self.show_new_next_var, command=self.save_settings).grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Checkbutton(grid, text="Show shuffle counter (e.g. 5/120)", variable=self.show_counter_var, command=self.save_settings).grid(row=5, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Label(grid, text="Counter size (px):").grid(row=5, column=2, sticky="w", pady=(8, 0))
+        ttk.Spinbox(grid, from_=6, to=200, textvariable=self.counter_size_var, width=10, command=self.save_settings).grid(row=5, column=3, sticky="w", padx=(8, 8), pady=(8, 0))
+        ttk.Label(grid, text="Counter position:").grid(row=5, column=4, sticky="w", pady=(8, 0))
+        ttk.Combobox(grid, textvariable=self.counter_position_var, values=COUNTER_POSITIONS, width=14, state="readonly").grid(row=5, column=5, sticky="w", padx=(8, 8), pady=(8, 0))
+        buttons.grid(row=6, column=0, columnspan=6, sticky="w", pady=(12, 0))
         ttk.Button(buttons, text="Apply playback now", command=self.apply_timing_now).pack(side="left")
         ttk.Button(buttons, text="Open preview", command=self.open_preview).pack(side="left", padx=(8, 0))
+        ttk.Button(buttons, text="Reshuffle now", command=self.reshuffle_now).pack(side="left", padx=(8, 0))
 
         runtime = ttk.Frame(self)
         runtime.pack(fill="x", padx=14, pady=8)
@@ -1090,7 +1186,8 @@ class App(tk.Tk):
         os.makedirs(web_root, exist_ok=True)
         index_path = os.path.join(web_root, "index.html")
         html = render_index_html(self.get_slide_duration_ms(), self.get_fade_duration_ms(), self.fit_mode_var.get().strip() or "contain", self.random_order_var.get(),
-                                 self.play_media_to_end_var.get(), self.mute_videos_var.get(), *self.get_counter_values())
+                                 self.play_media_to_end_var.get(), self.mute_videos_var.get(), *self.get_counter_values(),
+                                 show_new_next=self.show_new_next_var.get())
         created = not os.path.exists(index_path)
         with open(index_path, "w", encoding="utf-8") as f: f.write(html)
         return index_path, created
@@ -1101,7 +1198,8 @@ class App(tk.Tk):
         try:
             index_path, _ = self.ensure_index_html(web_root)
             if self.server.running:
-                self.server.update_config(slide_ms, fade_ms, random_order, self.play_media_to_end_var.get(), self.mute_videos_var.get(), *self.get_counter_values())
+                self.server.update_config(slide_ms, fade_ms, random_order, self.play_media_to_end_var.get(), self.mute_videos_var.get(), *self.get_counter_values(),
+                                 show_new_next=self.show_new_next_var.get())
                 self.status_var.set(f"Playback updated immediately. Slide: {slide_ms // 1000}s | Fade: {fade_ms}ms | Random: {'On' if random_order else 'Off'} | index.html updated: {index_path}")
             else:
                 self.status_var.set(f"Playback saved. Slide: {slide_ms // 1000}s | Fade: {fade_ms}ms | Random: {'On' if random_order else 'Off'} | index.html updated: {index_path}")
@@ -1118,7 +1216,8 @@ class App(tk.Tk):
         try:
             slide_ms = self.get_slide_duration_ms(); fade_ms = self.get_fade_duration_ms(); random_order = self.random_order_var.get()
             index_path, created = self.ensure_index_html(web_root)
-            self.config_state.set_values(slide_ms, fade_ms, random_order, self.play_media_to_end_var.get(), self.mute_videos_var.get(), *self.get_counter_values())
+            self.config_state.set_values(slide_ms, fade_ms, random_order, self.play_media_to_end_var.get(), self.mute_videos_var.get(), *self.get_counter_values(),
+                                 show_new_next=self.show_new_next_var.get())
             self.server.start(folders, web_root)
             self.start_button.configure(state="disabled")
             self.stop_button.configure(state="normal")
@@ -1136,6 +1235,13 @@ class App(tk.Tk):
         self.status_var.set("Server stopped.")
 
     def open_preview(self): webbrowser.open(self.url_var.get())
+
+    def reshuffle_now(self):
+        count = self.manifest_state.reshuffle()
+        if self.server.running:
+            self.status_var.set(f"Reshuffled {count} files. OBS starts the new order at the next slide.")
+        else:
+            self.status_var.set(f"Reshuffled {count} files. The new order is used when the server starts.")
 
     def copy_url(self):
         self.clipboard_clear(); self.clipboard_append(self.url_var.get()); self.status_var.set("URL copied to clipboard.")
@@ -1157,6 +1263,7 @@ class App(tk.Tk):
                 self.play_media_to_end_var.set(bool(data.get("play_media_to_end", True)))
                 self.mute_videos_var.set(bool(data.get("mute_videos", False)))
                 self.show_counter_var.set(bool(data.get("show_counter", True)))
+                self.show_new_next_var.set(bool(data.get("show_new_next", False)))
                 self.counter_size_var.set(str(clean_counter_size(data.get("counter_size", DEFAULT_COUNTER_SIZE))))
                 self.counter_position_var.set(clean_counter_position(data.get("counter_position", DEFAULT_COUNTER_POSITION)))
                 self.autostart_var.set(bool(data.get("autostart", False)))
@@ -1191,6 +1298,7 @@ class App(tk.Tk):
             "play_media_to_end": bool(self.play_media_to_end_var.get()),
             "mute_videos": bool(self.mute_videos_var.get()),
             "show_counter": bool(self.show_counter_var.get()),
+            "show_new_next": bool(self.show_new_next_var.get()),
             "counter_size": clean_counter_size(self.counter_size_var.get()),
             "counter_position": clean_counter_position(self.counter_position_var.get()),
             "autostart": bool(self.autostart_var.get()),

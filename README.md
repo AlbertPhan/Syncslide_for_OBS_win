@@ -9,7 +9,7 @@ SyncSlide for OBS is a lightweight desktop tool that creates a live-updating sli
 - Videos and GIFs can play to the end (short clips repeat until the slide duration is reached)
 - Optional video muting
 - Multi-folder playlist
-- Shuffle mode
+- Shuffle mode with a fixed order, "Reshuffle now" and an optional on-screen counter (e.g. `5/120`)
 - Adjustable slide duration
 - Adjustable fade duration
 - Contain / cover fit mode
@@ -17,7 +17,12 @@ SyncSlide for OBS is a lightweight desktop tool that creates a live-updating sli
 
 ## Shuffle mode
 
-Shuffle mode shuffles the full image list once, plays through it without immediate repeats, and reshuffles automatically when the list ends.
+Shuffle mode shuffles the full list once and then keeps that order: every file is shown once per loop, and the next loop repeats the same order. The order is saved by the app, so it survives restarts, and the slideshow remembers its place across OBS refreshes.
+
+- **New files** are slotted in at random spots in the part of the current loop that hasn't been shown yet, and keep that spot in later loops.
+- **Show new files next** (optional) plays new files right away; when the loop later reaches their spot, they are skipped so nothing repeats.
+- **Reshuffle now** makes a new order and starts a fresh loop.
+- **Shuffle counter** shows the position in the current loop, e.g. `5/120`.
 
 ## Local development
 
