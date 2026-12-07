@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import threading
@@ -116,6 +117,11 @@ HTML_TEMPLATE = """<!doctype html>
     let counterSize = __COUNTER_SIZE__;
     let counterPosition = "__COUNTER_POSITION__";
     const COUNTER_MARGIN_PX = 12;
+    // Version of this page's code. When the app reports a different version (the app
+    // was updated while OBS kept this page open), reload at the next slide change.
+    const PAGE_VERSION = "__PAGE_VERSION__";
+    const RELOAD_MARKER_KEY = "syncslide_obs_reloaded_for";
+    let pendingReload = false;
     const MANIFEST_REFRESH_MS = 3000;
     const CONFIG_REFRESH_MS = 1500;
     const MEDIA_LOAD_TIMEOUT_MS = 15000;
@@ -329,6 +335,7 @@ HTML_TEMPLATE = """<!doctype html>
         if (data.show_counter !== undefined) showCounter = !!data.show_counter;
         if (data.counter_size !== undefined) counterSize = Math.max(6, parseInt(data.counter_size, 10) || 14);
         if (data.counter_position) counterPosition = String(data.counter_position);
+        checkPageVersion(data.page_version);
         updateCounter();
         let reschedule = false;
         if (newSlide !== slideDurationMs) {
@@ -500,8 +507,26 @@ HTML_TEMPLATE = """<!doctype html>
       scheduleForCurrent();
     }
 
+    function checkPageVersion(serverVersion) {
+      if (!serverVersion || serverVersion === PAGE_VERSION || pendingReload) return;
+      // Reload only once per server version, so a stale index.html can't cause a reload loop.
+      try {
+        if (sessionStorage.getItem(RELOAD_MARKER_KEY) === serverVersion) return;
+        sessionStorage.setItem(RELOAD_MARKER_KEY, serverVersion);
+      } catch (err) {
+        return;
+      }
+      pendingReload = true;
+      if (!currentItem) location.reload();
+    }
+
     async function showNextSlide() {
       clearAdvanceTimer();
+      if (pendingReload) {
+        // The queue position is saved, so the reloaded page continues the current pass.
+        location.reload();
+        return;
+      }
       await updateManifest();
       const item = takeNextItem();
       if (!item) {
@@ -530,6 +555,10 @@ HTML_TEMPLATE = """<!doctype html>
 </html>
 """
 
+# Changes whenever the page code changes (not when settings change), so open
+# browser sources can tell they are running an outdated page.
+PAGE_VERSION = hashlib.sha1(HTML_TEMPLATE.encode("utf-8")).hexdigest()[:12]
+
 def render_index_html(slide_duration_ms: int, fade_duration_ms: int, object_fit: str, random_order: bool,
                       play_media_to_end: bool = True, mute_videos: bool = False,
                       show_counter: bool = True, counter_size: int = DEFAULT_COUNTER_SIZE,
@@ -543,6 +572,7 @@ def render_index_html(slide_duration_ms: int, fade_duration_ms: int, object_fit:
     html = html.replace("__SHOW_COUNTER__", "true" if show_counter else "false")
     html = html.replace("__COUNTER_SIZE__", str(clean_counter_size(counter_size)))
     html = html.replace("__COUNTER_POSITION__", clean_counter_position(counter_position))
+    html = html.replace("__PAGE_VERSION__", PAGE_VERSION)
     return html
 
 def _skip_gif_sub_blocks(f):
@@ -635,6 +665,7 @@ class ConfigState:
                 "show_counter": bool(self.show_counter),
                 "counter_size": int(self.counter_size),
                 "counter_position": self.counter_position,
+                "page_version": PAGE_VERSION,
             }).encode("utf-8")
 
 class ManifestState:
