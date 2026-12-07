@@ -64,6 +64,18 @@ DEFAULT_SLIDE_DURATION_MS = 5000
 DEFAULT_FADE_DURATION_MS = 1000
 DEFAULT_WEB_ROOT = str(Path.home() / "syncslide_obs_web")
 SETTINGS_PATH = Path.home() / ".syncslide_obs_settings.json"
+COUNTER_POSITIONS = ["bottom-right", "bottom-left", "top-right", "top-left"]
+DEFAULT_COUNTER_SIZE = 14
+DEFAULT_COUNTER_POSITION = "bottom-right"
+
+def clean_counter_size(value) -> int:
+    try:
+        return min(200, max(6, int(float(str(value).strip().replace(",", ".")))))
+    except (TypeError, ValueError):
+        return DEFAULT_COUNTER_SIZE
+
+def clean_counter_position(value) -> str:
+    return value if value in COUNTER_POSITIONS else DEFAULT_COUNTER_POSITION
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".webm", ".ogv"}
 ALLOWED_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
@@ -87,17 +99,23 @@ HTML_TEMPLATE = """<!doctype html>
     #stage { position:relative; width:100vw; height:100vh; background:#000; }
     .slide { position:absolute; inset:0; width:100%; height:100%; object-fit:__OBJECT_FIT__; opacity:0; transition:opacity __FADE_DURATION_MS__ms ease-in-out; background:#000; }
     .slide.visible { opacity:1; }
+    #counter { position:absolute; z-index:10; display:none; color:#fff; font-weight:600; line-height:1.2; padding:0.25em 0.55em; background:rgba(0,0,0,0.45); border-radius:0.35em; pointer-events:none; font-variant-numeric:tabular-nums; }
     #empty { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:rgba(255,255,255,0.78); font-size:22px; text-align:center; padding:40px; }
   </style>
 </head>
 <body>
   <div id="stage"><div id="empty">No images or videos found in the selected folders.</div></div>
+  <div id="counter"></div>
   <script>
     let slideDurationMs = __SLIDE_DURATION_MS__;
     let fadeDurationMs = __FADE_DURATION_MS__;
     let randomOrder = __RANDOM_ORDER__;
     let playMediaToEnd = __PLAY_MEDIA_TO_END__;
     let muteVideos = __MUTE_VIDEOS__;
+    let showCounter = __SHOW_COUNTER__;
+    let counterSize = __COUNTER_SIZE__;
+    let counterPosition = "__COUNTER_POSITION__";
+    const COUNTER_MARGIN_PX = 12;
     const MANIFEST_REFRESH_MS = 3000;
     const CONFIG_REFRESH_MS = 1500;
     const MEDIA_LOAD_TIMEOUT_MS = 15000;
@@ -111,12 +129,14 @@ HTML_TEMPLATE = """<!doctype html>
     //   remaining    - keys still to be shown in the current pass, in play order
     //   knownKeys    - keys that existed when `remaining` was last reconciled
     //   lastShownKey - the item most recently taken from the queue
+    //   passShown    - how many items have been taken in the current pass
     // The state is saved to localStorage so a page reload (OBS restart, source
     // refresh, scene change) continues the current pass instead of reshuffling.
     const QUEUE_STORAGE_KEY = "syncslide_obs_queue_v1";
     let remaining = [];
     let knownKeys = new Set();
     let lastShownKey = null;
+    let passShown = 0;
     let currentEl = null;
     let currentItem = null;
     let currentShownAt = 0;
@@ -137,6 +157,22 @@ HTML_TEMPLATE = """<!doctype html>
       return copy;
     }
 
+    function updateCounter() {
+      const el = document.getElementById("counter");
+      if (!showCounter || !manifestItems.length) {
+        el.style.display = "none";
+        return;
+      }
+      el.textContent = `${passShown}/${passShown + remaining.length}`;
+      el.style.fontSize = `${counterSize}px`;
+      const [vertical, horizontal] = counterPosition.split("-");
+      el.style.top = vertical === "top" ? `${COUNTER_MARGIN_PX}px` : "auto";
+      el.style.bottom = vertical === "top" ? "auto" : `${COUNTER_MARGIN_PX}px`;
+      el.style.left = horizontal === "left" ? `${COUNTER_MARGIN_PX}px` : "auto";
+      el.style.right = horizontal === "left" ? "auto" : `${COUNTER_MARGIN_PX}px`;
+      el.style.display = "block";
+    }
+
     function itemKey(item) {
       return item.url.split("?")[0];
     }
@@ -148,7 +184,7 @@ HTML_TEMPLATE = """<!doctype html>
     function saveQueueState() {
       try {
         localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify({
-          remaining, known: [...knownKeys], last: lastShownKey, random: randomOrder,
+          remaining, known: [...knownKeys], last: lastShownKey, random: randomOrder, shown: passShown,
         }));
       } catch (err) {
         console.error(err);
@@ -163,6 +199,7 @@ HTML_TEMPLATE = """<!doctype html>
           remaining = saved.remaining;
           knownKeys = new Set(saved.known || []);
           lastShownKey = saved.last || null;
+          passShown = Number.isInteger(saved.shown) ? saved.shown : Math.max(0, knownKeys.size - remaining.length);
           return !!saved.random;
         }
       } catch (err) {
@@ -174,12 +211,14 @@ HTML_TEMPLATE = """<!doctype html>
     // Sequential mode: everything after the last shown item, in folder order.
     function sequentialRemaining(keys) {
       const idx = keys.indexOf(lastShownKey);
+      passShown = idx + 1;
       return idx >= 0 ? keys.slice(idx + 1) : keys;
     }
 
     // Start a new pass once every item has been shown.
     function startNewPass() {
       const keys = manifestKeys();
+      passShown = 0;
       if (!randomOrder) {
         remaining = keys;
         return;
@@ -208,14 +247,22 @@ HTML_TEMPLATE = """<!doctype html>
       }
       knownKeys = keySet;
       saveQueueState();
+      updateCounter();
     }
 
     // Shuffle was switched on or off.
     function onOrderModeChanged() {
       const keys = manifestKeys();
-      remaining = randomOrder ? shuffleArray(keys.filter(k => k !== lastShownKey)) : sequentialRemaining(keys);
+      if (randomOrder) {
+        // New pass; the item on screen counts as its first.
+        passShown = keys.includes(lastShownKey) ? 1 : 0;
+        remaining = shuffleArray(keys.filter(k => k !== lastShownKey));
+      } else {
+        remaining = sequentialRemaining(keys);
+      }
       knownKeys = new Set(keys);
       saveQueueState();
+      updateCounter();
     }
 
     function takeNextItem() {
@@ -227,6 +274,7 @@ HTML_TEMPLATE = """<!doctype html>
           const item = itemsByKey.get(key);
           if (item) {
             lastShownKey = key;
+            passShown += 1;
             saveQueueState();
             return item;
           }
@@ -278,6 +326,10 @@ HTML_TEMPLATE = """<!doctype html>
         const newRandom = !!data.random_order;
         const newPlayToEnd = data.play_media_to_end === undefined ? playMediaToEnd : !!data.play_media_to_end;
         const newMute = data.mute_videos === undefined ? muteVideos : !!data.mute_videos;
+        if (data.show_counter !== undefined) showCounter = !!data.show_counter;
+        if (data.counter_size !== undefined) counterSize = Math.max(6, parseInt(data.counter_size, 10) || 14);
+        if (data.counter_position) counterPosition = String(data.counter_position);
+        updateCounter();
         let reschedule = false;
         if (newSlide !== slideDurationMs) {
           slideDurationMs = newSlide;
@@ -443,6 +495,7 @@ HTML_TEMPLATE = """<!doctype html>
       currentShownAt = performance.now();
       void el.offsetWidth; // force layout so the opacity transition runs
       el.classList.add("visible");
+      updateCounter();
       if (previous) setTimeout(() => disposeElement(previous), fadeDurationMs + 50);
       scheduleForCurrent();
     }
@@ -465,6 +518,7 @@ HTML_TEMPLATE = """<!doctype html>
       await updateConfig();
       if (savedRandom !== undefined && savedRandom !== randomOrder) onOrderModeChanged();
       updateEmptyState();
+      updateCounter();
       setInterval(updateManifest, MANIFEST_REFRESH_MS);
       setInterval(updateConfig, CONFIG_REFRESH_MS);
       showNextSlide();
@@ -477,13 +531,18 @@ HTML_TEMPLATE = """<!doctype html>
 """
 
 def render_index_html(slide_duration_ms: int, fade_duration_ms: int, object_fit: str, random_order: bool,
-                      play_media_to_end: bool = True, mute_videos: bool = False) -> str:
+                      play_media_to_end: bool = True, mute_videos: bool = False,
+                      show_counter: bool = True, counter_size: int = DEFAULT_COUNTER_SIZE,
+                      counter_position: str = DEFAULT_COUNTER_POSITION) -> str:
     html = HTML_TEMPLATE.replace("__SLIDE_DURATION_MS__", str(max(1000, int(slide_duration_ms))))
     html = html.replace("__FADE_DURATION_MS__", str(max(0, int(fade_duration_ms))))
     html = html.replace("__OBJECT_FIT__", "cover" if object_fit == "cover" else "contain")
     html = html.replace("__RANDOM_ORDER__", "true" if random_order else "false")
     html = html.replace("__PLAY_MEDIA_TO_END__", "true" if play_media_to_end else "false")
     html = html.replace("__MUTE_VIDEOS__", "true" if mute_videos else "false")
+    html = html.replace("__SHOW_COUNTER__", "true" if show_counter else "false")
+    html = html.replace("__COUNTER_SIZE__", str(clean_counter_size(counter_size)))
+    html = html.replace("__COUNTER_POSITION__", clean_counter_position(counter_position))
     return html
 
 def _skip_gif_sub_blocks(f):
@@ -547,15 +606,23 @@ class ConfigState:
         self.random_order = False
         self.play_media_to_end = True
         self.mute_videos = False
+        self.show_counter = True
+        self.counter_size = DEFAULT_COUNTER_SIZE
+        self.counter_position = DEFAULT_COUNTER_POSITION
 
     def set_values(self, slide_duration_ms: int, fade_duration_ms: int, random_order: bool,
-                   play_media_to_end: bool = True, mute_videos: bool = False):
+                   play_media_to_end: bool = True, mute_videos: bool = False,
+                   show_counter: bool = True, counter_size: int = DEFAULT_COUNTER_SIZE,
+                   counter_position: str = DEFAULT_COUNTER_POSITION):
         with self.lock:
             self.slide_duration_ms = max(1000, int(slide_duration_ms))
             self.fade_duration_ms = max(0, int(fade_duration_ms))
             self.random_order = bool(random_order)
             self.play_media_to_end = bool(play_media_to_end)
             self.mute_videos = bool(mute_videos)
+            self.show_counter = bool(show_counter)
+            self.counter_size = clean_counter_size(counter_size)
+            self.counter_position = clean_counter_position(counter_position)
 
     def get_json(self):
         with self.lock:
@@ -565,6 +632,9 @@ class ConfigState:
                 "random_order": bool(self.random_order),
                 "play_media_to_end": bool(self.play_media_to_end),
                 "mute_videos": bool(self.mute_videos),
+                "show_counter": bool(self.show_counter),
+                "counter_size": int(self.counter_size),
+                "counter_position": self.counter_position,
             }).encode("utf-8")
 
 class ManifestState:
@@ -819,9 +889,8 @@ class ServerController:
                 self.observers.append((observer, watcher))
         self.running = True
 
-    def update_config(self, slide_duration_ms: int, fade_duration_ms: int, random_order: bool,
-                      play_media_to_end: bool = True, mute_videos: bool = False):
-        self.config_state.set_values(slide_duration_ms, fade_duration_ms, random_order, play_media_to_end, mute_videos)
+    def update_config(self, *args, **kwargs):
+        self.config_state.set_values(*args, **kwargs)
 
     def stop(self):
         for observer, watcher in self.observers:
@@ -842,7 +911,6 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_NAME)
-        self.geometry("1080x650")
         self.resizable(False, False)
         self.manifest_state = ManifestState()
         self.config_state = ConfigState()
@@ -856,9 +924,15 @@ class App(tk.Tk):
         self.random_order_var = tk.BooleanVar(value=False)
         self.play_media_to_end_var = tk.BooleanVar(value=True)
         self.mute_videos_var = tk.BooleanVar(value=False)
+        self.show_counter_var = tk.BooleanVar(value=True)
+        self.counter_size_var = tk.StringVar(value=str(DEFAULT_COUNTER_SIZE))
+        self.counter_position_var = tk.StringVar(value=DEFAULT_COUNTER_POSITION)
         self.autostart_var = tk.BooleanVar(value=False)
         self.load_settings()
         self.create_widgets()
+        # Size the window to fit its contents (fonts scale with Windows display settings).
+        self.update_idletasks()
+        self.geometry(f"{max(1080, self.winfo_reqwidth())}x{self.winfo_reqheight()}")
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def create_widgets(self):
@@ -902,10 +976,15 @@ class App(tk.Tk):
         ttk.Label(grid, text="Media fit:").grid(row=2, column=4, sticky="w", pady=(8, 0))
         ttk.Combobox(grid, textvariable=self.fit_mode_var, values=["contain", "cover"], width=12, state="readonly").grid(row=2, column=5, sticky="w", padx=(8, 8), pady=(8, 0))
         ttk.Checkbutton(grid, text="Random order (shuffle full list)", variable=self.random_order_var, command=self.save_settings).grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
-        ttk.Checkbutton(grid, text="Play videos/GIFs to the end (min. slide duration)", variable=self.play_media_to_end_var, command=self.save_settings).grid(row=3, column=2, columnspan=2, sticky="w", pady=(10, 0))
+        ttk.Checkbutton(grid, text="Play videos/GIFs to the end", variable=self.play_media_to_end_var, command=self.save_settings).grid(row=3, column=2, columnspan=2, sticky="w", pady=(10, 0))
         ttk.Checkbutton(grid, text="Mute videos", variable=self.mute_videos_var, command=self.save_settings).grid(row=3, column=4, columnspan=2, sticky="w", pady=(10, 0))
         buttons = ttk.Frame(grid)
-        buttons.grid(row=4, column=0, columnspan=6, sticky="w", pady=(12, 0))
+        ttk.Checkbutton(grid, text="Show shuffle counter (e.g. 5/120)", variable=self.show_counter_var, command=self.save_settings).grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Label(grid, text="Counter size (px):").grid(row=4, column=2, sticky="w", pady=(8, 0))
+        ttk.Spinbox(grid, from_=6, to=200, textvariable=self.counter_size_var, width=10, command=self.save_settings).grid(row=4, column=3, sticky="w", padx=(8, 8), pady=(8, 0))
+        ttk.Label(grid, text="Counter position:").grid(row=4, column=4, sticky="w", pady=(8, 0))
+        ttk.Combobox(grid, textvariable=self.counter_position_var, values=COUNTER_POSITIONS, width=14, state="readonly").grid(row=4, column=5, sticky="w", padx=(8, 8), pady=(8, 0))
+        buttons.grid(row=5, column=0, columnspan=6, sticky="w", pady=(12, 0))
         ttk.Button(buttons, text="Apply playback now", command=self.apply_timing_now).pack(side="left")
         ttk.Button(buttons, text="Open preview", command=self.open_preview).pack(side="left", padx=(8, 0))
 
@@ -971,11 +1050,16 @@ class App(tk.Tk):
         except Exception: ms = DEFAULT_FADE_DURATION_MS
         ms = max(0, ms); self.fade_ms_var.set(str(ms)); return ms
 
+    def get_counter_values(self):
+        size = clean_counter_size(self.counter_size_var.get())
+        self.counter_size_var.set(str(size))
+        return bool(self.show_counter_var.get()), size, clean_counter_position(self.counter_position_var.get())
+
     def ensure_index_html(self, web_root: str):
         os.makedirs(web_root, exist_ok=True)
         index_path = os.path.join(web_root, "index.html")
         html = render_index_html(self.get_slide_duration_ms(), self.get_fade_duration_ms(), self.fit_mode_var.get().strip() or "contain", self.random_order_var.get(),
-                                 self.play_media_to_end_var.get(), self.mute_videos_var.get())
+                                 self.play_media_to_end_var.get(), self.mute_videos_var.get(), *self.get_counter_values())
         created = not os.path.exists(index_path)
         with open(index_path, "w", encoding="utf-8") as f: f.write(html)
         return index_path, created
@@ -986,7 +1070,7 @@ class App(tk.Tk):
         try:
             index_path, _ = self.ensure_index_html(web_root)
             if self.server.running:
-                self.server.update_config(slide_ms, fade_ms, random_order, self.play_media_to_end_var.get(), self.mute_videos_var.get())
+                self.server.update_config(slide_ms, fade_ms, random_order, self.play_media_to_end_var.get(), self.mute_videos_var.get(), *self.get_counter_values())
                 self.status_var.set(f"Playback updated immediately. Slide: {slide_ms // 1000}s | Fade: {fade_ms}ms | Random: {'On' if random_order else 'Off'} | index.html updated: {index_path}")
             else:
                 self.status_var.set(f"Playback saved. Slide: {slide_ms // 1000}s | Fade: {fade_ms}ms | Random: {'On' if random_order else 'Off'} | index.html updated: {index_path}")
@@ -1003,7 +1087,7 @@ class App(tk.Tk):
         try:
             slide_ms = self.get_slide_duration_ms(); fade_ms = self.get_fade_duration_ms(); random_order = self.random_order_var.get()
             index_path, created = self.ensure_index_html(web_root)
-            self.config_state.set_values(slide_ms, fade_ms, random_order, self.play_media_to_end_var.get(), self.mute_videos_var.get())
+            self.config_state.set_values(slide_ms, fade_ms, random_order, self.play_media_to_end_var.get(), self.mute_videos_var.get(), *self.get_counter_values())
             self.server.start(folders, web_root)
             self.start_button.configure(state="disabled")
             self.stop_button.configure(state="normal")
@@ -1041,6 +1125,9 @@ class App(tk.Tk):
                 self.random_order_var.set(bool(data.get("random_order", False)))
                 self.play_media_to_end_var.set(bool(data.get("play_media_to_end", True)))
                 self.mute_videos_var.set(bool(data.get("mute_videos", False)))
+                self.show_counter_var.set(bool(data.get("show_counter", True)))
+                self.counter_size_var.set(str(clean_counter_size(data.get("counter_size", DEFAULT_COUNTER_SIZE))))
+                self.counter_position_var.set(clean_counter_position(data.get("counter_position", DEFAULT_COUNTER_POSITION)))
                 self.autostart_var.set(bool(data.get("autostart", False)))
             except Exception:
                 self.web_root_var.set(DEFAULT_WEB_ROOT)
@@ -1072,6 +1159,9 @@ class App(tk.Tk):
             "random_order": bool(self.random_order_var.get()),
             "play_media_to_end": bool(self.play_media_to_end_var.get()),
             "mute_videos": bool(self.mute_videos_var.get()),
+            "show_counter": bool(self.show_counter_var.get()),
+            "counter_size": clean_counter_size(self.counter_size_var.get()),
+            "counter_position": clean_counter_position(self.counter_position_var.get()),
             "autostart": bool(self.autostart_var.get()),
         }
         SETTINGS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
